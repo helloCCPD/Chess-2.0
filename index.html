@@ -92,7 +92,11 @@
       const TAILWIND_BROWSER_CDN = 'https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4';
       const SUCRASE_CDN = 'https://cdn.jsdelivr.net/npm/sucrase@3.35.0/+esm';
       const LEXER_CDN = 'https://cdn.jsdelivr.net/npm/es-module-lexer@1.6.0/+esm';
-      const PEERJS_CDN = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/+esm';
+      const MQTT_CDN = 'https://cdn.jsdelivr.net/npm/mqtt@5.10.3/dist/mqtt.esm.js';
+      const MQTT_BROKERS = [
+        'wss://broker.emqx.io:8084/mqtt',
+        'wss://broker.hivemq.com:8884/mqtt',
+      ];
 
       // Safely guard history.replaceState in sandboxed / srcdoc / Google Docs HTML viewers
       try {
@@ -196,7 +200,526 @@
         }
       }
 
-      function installVirtualWebSocketBridge({ RoomManager, VariantRoomManager, normalizeRoomCode }) {
+      /**
+       * Shared MQTT-over-WSS (port 443) pub/sub relay client.
+       * Works inside Google Docs / Drive / Chromebooks / sandboxes where WebRTC UDP is blocked.
+       */
+      function createMqttRelay() {
+        let clientPromise = null;
+        const topicListeners = new Map(); // topic -> Set<(payload) => void>
+
+        function connectWithBroker(mqtt, idx) {
+          return new Promise((resolve, reject) => {
+            if (idx >= MQTT_BROKERS.length) {
+              reject(new Error('No MQTT WSS broker reachable'));
+              return;
+            }
+            const url = MQTT_BROKERS[idx];
+            let settled = false;
+            const client = mqtt.connect(url, {
+              connectTimeout: 4500,
+              reconnectPeriod: 2000,
+              clean: true,
+            });
+
+            client.on('connect', () => {
+              if (!settled) {
+                settled = true;
+                resolve(client);
+              }
+            });
+
+            client.on('message', (topic, buf) => {
+              const set = topicListeners.get(topic);
+              if (!set || set.size === 0) return;
+              let parsed = null;
+              try {
+                parsed = JSON.parse(buf.toString());
+              } catch {
+                return;
+              }
+              for (const fn of set) {
+                try {
+                  fn(parsed);
+                } catch {}
+              }
+            });
+
+            client.on('error', () => {
+              if (!settled) {
+                settled = true;
+                try {
+                  client.end(true);
+                } catch {}
+                connectWithBroker(mqtt, idx + 1).then(resolve, reject);
+              }
+            });
+          });
+        }
+
+        function getClient() {
+          if (!clientPromise) {
+            clientPromise = import(/* @vite-ignore */ MQTT_CDN)
+              .then((mod) => {
+                const mqtt = mod.default || mod;
+                return connectWithBroker(mqtt, 0);
+              })
+              .catch(() => null);
+          }
+          return clientPromise;
+        }
+
+        // Start connecting eagerly in the background
+        getClient();
+
+        async function subscribe(topic, handler) {
+          if (!topicListeners.has(topic)) topicListeners.set(topic, new Set());
+          topicListeners.get(topic).add(handler);
+          const client = await getClient();
+          if (!client) return () => {};
+          await new Promise((resolve) => {
+            client.subscribe(topic, { qos: 1 }, () => resolve());
+          });
+          return () => {
+            const set = topicListeners.get(topic);
+            if (set) {
+              set.delete(handler);
+              if (set.size === 0) {
+                topicListeners.delete(topic);
+                try {
+                  client.unsubscribe(topic);
+                } catch {}
+              }
+            }
+          };
+        }
+
+        async function publish(topic, data) {
+          const client = await getClient();
+          if (!client) return false;
+          try {
+            client.publish(topic, JSON.stringify(data), { qos: 1 });
+            return true;
+          } catch {
+            return false;
+          }
+        }
+
+        return { subscribe, publish, warmUp: getClient };
+      }
+
+      function createRelayGuestClient(mqttRelay, cleanCode, initialJoinMsg, onMessage, onError) {
+        const clientId = `guest-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`;
+        const c2hTopic = `crown-square/v1/room/${cleanCode}/c2h`;
+        const h2cTopic = `crown-square/v1/room/${cleanCode}/h2c`;
+        let settled = false;
+        let closed = false;
+        let winningTransport = null; // 'bc' | 'mqtt'
+        let bc = null;
+        let unsubMqtt = null;
+
+        const timeoutTimer = setTimeout(() => {
+          if (!settled && !closed) {
+            settled = true;
+            cleanup();
+            onError();
+          }
+        }, 7000);
+
+        function cleanup() {
+          closed = true;
+          clearTimeout(timeoutTimer);
+          try {
+            bc?.close();
+          } catch {}
+          bc = null;
+          if (unsubMqtt) {
+            try {
+              unsubMqtt();
+            } catch {}
+            unsubMqtt = null;
+          }
+        }
+
+        function handleIncoming(source, payload) {
+          if (closed || !payload || !payload.msg) return;
+          if (payload.kind === 'direct' && payload.targetClientId !== clientId) return;
+          if (winningTransport && winningTransport !== source) return;
+          if (!settled) {
+            settled = true;
+            winningTransport = source;
+            clearTimeout(timeoutTimer);
+            if (source === 'bc' && unsubMqtt) {
+              try {
+                unsubMqtt();
+              } catch {}
+              unsubMqtt = null;
+            } else if (source === 'mqtt' && bc) {
+              try {
+                bc.close();
+              } catch {}
+              bc = null;
+            }
+          }
+          onMessage(payload.msg);
+        }
+
+        if (typeof BroadcastChannel !== 'undefined') {
+          try {
+            bc = new BroadcastChannel(`crown-square-room-${cleanCode}`);
+            bc.onmessage = (ev) => handleIncoming('bc', ev.data);
+            bc.postMessage({ kind: 'client', clientId, msg: initialJoinMsg });
+          } catch {}
+        }
+
+        mqttRelay
+          .subscribe(h2cTopic, (payload) => handleIncoming('mqtt', payload))
+          .then((unsub) => {
+            if (closed || (settled && winningTransport === 'bc')) {
+              unsub();
+              return;
+            }
+            unsubMqtt = unsub;
+            mqttRelay.publish(c2hTopic, { kind: 'client', clientId, msg: initialJoinMsg });
+          });
+
+        return {
+          send(msg) {
+            if (closed) return;
+            const envelope = { kind: 'client', clientId, msg };
+            if (winningTransport === 'bc' && bc) {
+              try {
+                bc.postMessage(envelope);
+              } catch {}
+            } else {
+              mqttRelay.publish(c2hTopic, envelope);
+            }
+          },
+          close: cleanup,
+        };
+      }
+
+      function installCustomWebSocket(CustomWebSocket) {
+        globalThis.__CrownSquareWebSocket = CustomWebSocket;
+        try {
+          const desc = Object.getOwnPropertyDescriptor(window, 'WebSocket');
+          if (!desc || desc.configurable) {
+            Object.defineProperty(window, 'WebSocket', {
+              value: CustomWebSocket,
+              configurable: true,
+              writable: true,
+              enumerable: true,
+            });
+          }
+        } catch {
+          // window.WebSocket can be getter-only and non-configurable in preview proxies;
+          // compiled repo modules bind WebSocket from globalThis.__CrownSquareWebSocket.
+        }
+      }
+
+      /**
+       * Hybrid bridge used when running WITH a real server.ts backend:
+       * - Normal traffic goes to NativeWebSocket (/ws).
+       * - Rooms created here are ALSO published on MQTT WSS + BroadcastChannel by opening an
+       *   auxiliary NativeWebSocket for each remote guest (e.g. from Google Docs).
+       * - If a room:join gets "Room not found" from server.ts, it automatically falls back to
+       *   MQTT WSS / BroadcastChannel to join rooms hosted inside Google Docs or another tab!
+       */
+      function installHybridBackendBridge(mqttRelay, normalizeRoomCode) {
+        const NativeWebSocket = window.WebSocket;
+        const hostedBridges = new Map(); // code -> { bc, unsubMqtt, guests: Map<clientId, ...> }
+
+        function closeHostedBridge(code) {
+          const cleanCode = normalizeRoomCode(code);
+          const entry = hostedBridges.get(cleanCode);
+          if (!entry) return;
+          hostedBridges.delete(cleanCode);
+          try {
+            entry.bc?.close();
+          } catch {}
+          if (entry.unsubMqtt) {
+            try {
+              entry.unsubMqtt();
+            } catch {}
+          }
+          for (const g of entry.guests.values()) {
+            try {
+              g.ws?.close();
+            } catch {}
+          }
+          entry.guests.clear();
+        }
+
+        function ensureServerRelayHost(code, wsUrl) {
+          const cleanCode = normalizeRoomCode(code);
+          if (hostedBridges.has(cleanCode)) return;
+
+          const c2hTopic = `crown-square/v1/room/${cleanCode}/c2h`;
+          const h2cTopic = `crown-square/v1/room/${cleanCode}/h2c`;
+
+          const entry = {
+            bc: null,
+            unsubMqtt: null,
+            guests: new Map(),
+          };
+          hostedBridges.set(cleanCode, entry);
+
+          function routeGuestMessage(clientId, msg, replyFn) {
+            let guest = entry.guests.get(clientId);
+            if (!guest) {
+              const auxWs = new NativeWebSocket(wsUrl);
+              guest = { ws: auxWs, queue: [], replyFn };
+              entry.guests.set(clientId, guest);
+
+              auxWs.onopen = () => {
+                while (guest.queue.length > 0 && auxWs.readyState === 1) {
+                  auxWs.send(JSON.stringify(guest.queue.shift()));
+                }
+              };
+              auxWs.onmessage = (ev) => {
+                try {
+                  const serverMsg = JSON.parse(String(ev.data));
+                  guest.replyFn({ kind: 'direct', targetClientId: clientId, msg: serverMsg });
+                } catch {}
+              };
+              auxWs.onclose = () => {
+                entry.guests.delete(clientId);
+              };
+            }
+
+            guest.replyFn = replyFn;
+            if (guest.ws.readyState === 1) {
+              guest.ws.send(JSON.stringify(msg));
+            } else if (guest.ws.readyState === 0) {
+              guest.queue.push(msg);
+            }
+          }
+
+          if (typeof BroadcastChannel !== 'undefined') {
+            try {
+              const bc = new BroadcastChannel(`crown-square-room-${cleanCode}`);
+              entry.bc = bc;
+              bc.onmessage = (ev) => {
+                const payload = ev.data;
+                if (!payload || payload.kind !== 'client' || !payload.clientId || !payload.msg) return;
+                routeGuestMessage(payload.clientId, payload.msg, (out) => {
+                  try {
+                    bc.postMessage(out);
+                  } catch {}
+                });
+              };
+            } catch {}
+          }
+
+          mqttRelay
+            .subscribe(c2hTopic, (payload) => {
+              if (!payload || payload.kind !== 'client' || !payload.clientId || !payload.msg) return;
+              routeGuestMessage(payload.clientId, payload.msg, (out) => {
+                mqttRelay.publish(h2cTopic, out);
+              });
+            })
+            .then((unsub) => {
+              if (!hostedBridges.has(cleanCode)) {
+                unsub();
+                return;
+              }
+              entry.unsubMqtt = unsub;
+            });
+        }
+
+        class HybridWebSocket {
+          static CONNECTING = 0;
+          static OPEN = 1;
+          static CLOSING = 2;
+          static CLOSED = 3;
+
+          CONNECTING = 0;
+          OPEN = 1;
+          CLOSING = 2;
+          CLOSED = 3;
+
+          constructor(url, protocols) {
+            const urlStr = String(url ?? '');
+            if (!urlStr.endsWith('/ws')) {
+              return new NativeWebSocket(url, protocols);
+            }
+            this.url = urlStr;
+            this.readyState = 0;
+            this._listeners = new Map();
+            this.onopen = null;
+            this.onmessage = null;
+            this.onclose = null;
+            this.onerror = null;
+
+            this._pendingCreate = false;
+            this._hostedCode = null;
+            this._pendingJoin = null;
+            this._remoteGuest = null;
+
+            const ws = new NativeWebSocket(url, protocols);
+            this._ws = ws;
+
+            ws.onopen = (ev) => {
+              this.readyState = 1;
+              this._emit('open', ev);
+            };
+            ws.onerror = (ev) => {
+              this._emit('error', ev);
+            };
+            ws.onclose = (ev) => {
+              this.readyState = 3;
+              if (this._hostedCode) closeHostedBridge(this._hostedCode);
+              if (this._remoteGuest) {
+                this._remoteGuest.close();
+                this._remoteGuest = null;
+              }
+              this._emit('close', ev);
+            };
+            ws.onmessage = (ev) => {
+              let msg;
+              try {
+                msg = JSON.parse(String(ev.data));
+              } catch {
+                this._emit('message', ev);
+                return;
+              }
+
+              if ((msg.type === 'room:joined' || msg.type === 'variant:joined') && this._pendingCreate) {
+                this._pendingCreate = false;
+                this._hostedCode = msg.code;
+                ensureServerRelayHost(msg.code, urlStr);
+              }
+
+              if (
+                (msg.type === 'room:joined' || msg.type === 'variant:joined') &&
+                this._pendingJoin &&
+                normalizeRoomCode(msg.code || '') === this._pendingJoin.code
+              ) {
+                this._pendingJoin = null;
+              }
+
+              if (
+                (msg.type === 'room:error' || msg.type === 'variant:error') &&
+                this._pendingJoin &&
+                typeof msg.message === 'string' &&
+                msg.message.toLowerCase().includes('not found')
+              ) {
+                const pending = this._pendingJoin;
+                this._pendingJoin = null;
+                if (this._remoteGuest) {
+                  this._remoteGuest.close();
+                  this._remoteGuest = null;
+                }
+                this._remoteGuest = createRelayGuestClient(
+                  mqttRelay,
+                  pending.code,
+                  pending.msg,
+                  (remoteMsg) => {
+                    this._emit(
+                      'message',
+                      new MessageEvent('message', { data: JSON.stringify(remoteMsg) })
+                    );
+                  },
+                  () => {
+                    this._remoteGuest = null;
+                    this._emit('message', ev);
+                  }
+                );
+                return;
+              }
+
+              this._emit('message', ev);
+            };
+          }
+
+          addEventListener(type, fn) {
+            if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+            this._listeners.get(type).add(fn);
+          }
+
+          removeEventListener(type, fn) {
+            this._listeners.get(type)?.delete(fn);
+          }
+
+          _emit(type, event) {
+            const handler = this[`on${type}`];
+            if (typeof handler === 'function') handler.call(this, event);
+            const set = this._listeners.get(type);
+            if (set) {
+              for (const fn of set) fn.call(this, event);
+            }
+          }
+
+          send(data) {
+            let msg = null;
+            try {
+              msg = JSON.parse(String(data));
+            } catch {}
+
+            if (msg?.type === 'room:create' || msg?.type === 'variant:create') {
+              if (this._hostedCode) {
+                closeHostedBridge(this._hostedCode);
+                this._hostedCode = null;
+              }
+              if (this._remoteGuest) {
+                this._remoteGuest.close();
+                this._remoteGuest = null;
+              }
+              this._pendingCreate = true;
+              this._pendingJoin = null;
+              this._ws.send(data);
+              return;
+            }
+
+            if (msg?.type === 'room:join' || msg?.type === 'variant:join') {
+              if (this._remoteGuest) {
+                this._remoteGuest.close();
+                this._remoteGuest = null;
+              }
+              this._pendingCreate = false;
+              this._pendingJoin = { code: normalizeRoomCode(msg.code || ''), msg };
+              this._ws.send(data);
+              return;
+            }
+
+            if (msg?.type === 'room:leave' || msg?.type === 'variant:leave') {
+              if (this._hostedCode) {
+                closeHostedBridge(this._hostedCode);
+                this._hostedCode = null;
+              }
+              if (this._remoteGuest) {
+                this._remoteGuest.send(msg);
+                this._remoteGuest.close();
+                this._remoteGuest = null;
+                return;
+              }
+            }
+
+            if (this._remoteGuest && msg) {
+              this._remoteGuest.send(msg);
+              return;
+            }
+
+            this._ws.send(data);
+          }
+
+          close() {
+            if (this._hostedCode) {
+              closeHostedBridge(this._hostedCode);
+              this._hostedCode = null;
+            }
+            if (this._remoteGuest) {
+              this._remoteGuest.close();
+              this._remoteGuest = null;
+            }
+            this._ws.close();
+          }
+        }
+
+        installCustomWebSocket(HybridWebSocket);
+      }
+
+      function installVirtualWebSocketBridge({ RoomManager, VariantRoomManager, normalizeRoomCode }, mqttRelay) {
         const NativeWebSocket = window.WebSocket;
         const roomManager = new RoomManager();
         const variantRoomManager = new VariantRoomManager(Math.random, (code) =>
@@ -205,15 +728,7 @@
 
         const localClients = new Map();
         const variantBotTimers = new Map();
-        const hostedChannels = new Map(); // code -> { bc, peer, conns: Map<clientId, DataConnection> }
-        let peerModPromise = null;
-
-        function getPeerModule() {
-          if (!peerModPromise) {
-            peerModPromise = import(/* @vite-ignore */ PEERJS_CDN).catch(() => null);
-          }
-          return peerModPromise;
-        }
+        const hostedChannels = new Map();
 
         function deliverToLocalSocket(sock, msg) {
           if (sock.readyState !== 1) return;
@@ -236,15 +751,13 @@
           }
           const hosted = hostedChannels.get(snapshot.code);
           if (hosted) {
-            if (hosted.bc) {
+            if (hosted.hasBcGuests && hosted.bc) {
               try {
                 hosted.bc.postMessage({ kind: 'broadcast', msg });
               } catch {}
             }
-            for (const conn of hosted.conns.values()) {
-              try {
-                if (conn.open) conn.send({ kind: 'broadcast', msg });
-              } catch {}
+            if (hosted.hasMqttGuests) {
+              mqttRelay.publish(hosted.h2cTopic, { kind: 'broadcast', msg });
             }
           }
         }
@@ -262,19 +775,16 @@
           }
           const hosted = hostedChannels.get(cleanCode);
           if (hosted) {
-            for (const [peerClientId, role] of hosted.roles.entries()) {
-              const snap = variantRoomManager.getSnapshot(cleanCode, role);
+            for (const [peerClientId, info] of hosted.guests.entries()) {
+              const snap = variantRoomManager.getSnapshot(cleanCode, info.role);
               if (!snap) continue;
-              const msg = { type: 'variant:state', state: snap };
-              const conn = hosted.conns.get(peerClientId);
-              if (conn?.open) {
+              const payload = { kind: 'direct', targetClientId: peerClientId, msg: { type: 'variant:state', state: snap } };
+              if (info.via === 'bc' && hosted.bc) {
                 try {
-                  conn.send({ kind: 'direct', targetClientId: peerClientId, msg });
+                  hosted.bc.postMessage(payload);
                 } catch {}
-              } else if (hosted.bc) {
-                try {
-                  hosted.bc.postMessage({ kind: 'direct', targetClientId: peerClientId, msg });
-                } catch {}
+              } else if (info.via === 'mqtt') {
+                mqttRelay.publish(hosted.h2cTopic, payload);
               }
             }
           }
@@ -295,10 +805,13 @@
           variantBotTimers.set(cleanCode, timer);
         }
 
-        function handleHostedRemoteAction(code, clientId, msg, replyFn) {
+        function handleHostedRemoteAction(code, clientId, via, msg, replyFn) {
           const cleanCode = normalizeRoomCode(code);
           const hosted = hostedChannels.get(cleanCode);
           if (!hosted) return;
+
+          if (via === 'bc') hosted.hasBcGuests = true;
+          if (via === 'mqtt') hosted.hasMqttGuests = true;
 
           if (msg.type === 'room:join') {
             if (!roomManager.hasRoom(cleanCode) && variantRoomManager.hasRoom(cleanCode)) {
@@ -311,8 +824,11 @@
                 replyFn({ type: 'variant:error', code: cleanCode, message: joinedVar.error });
                 return;
               }
-              hosted.tokens.set(clientId, joinedVar.data.playerToken);
-              hosted.roles.set(clientId, joinedVar.data.role);
+              hosted.guests.set(clientId, {
+                token: joinedVar.data.playerToken,
+                role: joinedVar.data.role,
+                via,
+              });
               replyFn({
                 type: 'variant:joined',
                 code: joinedVar.data.code,
@@ -334,7 +850,7 @@
               replyFn({ type: 'room:error', code: cleanCode, message: joined.error });
               return;
             }
-            hosted.tokens.set(clientId, joined.data.playerToken);
+            hosted.guests.set(clientId, { token: joined.data.playerToken, role: joined.data.role, via });
             replyFn({
               type: 'room:joined',
               code: joined.data.code,
@@ -346,8 +862,9 @@
             return;
           }
 
-          const token = hosted.tokens.get(clientId);
-          if (!token) return;
+          const guestInfo = hosted.guests.get(clientId);
+          if (!guestInfo) return;
+          const token = guestInfo.token;
 
           if (msg.type === 'room:move') {
             const res = roomManager.makeMove({
@@ -394,8 +911,11 @@
               replyFn({ type: 'variant:error', code: cleanCode, message: joined.error });
               return;
             }
-            hosted.tokens.set(clientId, joined.data.playerToken);
-            hosted.roles.set(clientId, joined.data.role);
+            hosted.guests.set(clientId, {
+              token: joined.data.playerToken,
+              role: joined.data.role,
+              via,
+            });
             replyFn({
               type: 'variant:joined',
               code: joined.data.code,
@@ -433,6 +953,13 @@
               broadcastVariantRoom(cleanCode);
               scheduleVariantBotStepIfNeeded(cleanCode);
             }
+          } else if (msg.type === 'variant:rematch') {
+            const res = variantRoomManager.requestRematch(cleanCode, token);
+            if (!res.ok) replyFn({ type: 'variant:error', code: cleanCode, message: res.error });
+            else {
+              broadcastVariantRoom(cleanCode);
+              scheduleVariantBotStepIfNeeded(cleanCode);
+            }
           } else if (msg.type === 'variant:chat') {
             const res = variantRoomManager.sendChat({
               code: cleanCode,
@@ -448,12 +975,16 @@
         function ensureHostSharing(code) {
           const cleanCode = normalizeRoomCode(code);
           if (hostedChannels.has(cleanCode)) return;
+          const c2hTopic = `crown-square/v1/room/${cleanCode}/c2h`;
+          const h2cTopic = `crown-square/v1/room/${cleanCode}/h2c`;
           const entry = {
             bc: null,
-            peer: null,
-            conns: new Map(),
-            tokens: new Map(),
-            roles: new Map(),
+            unsubMqtt: null,
+            c2hTopic,
+            h2cTopic,
+            hasBcGuests: false,
+            hasMqttGuests: false,
+            guests: new Map(),
           };
           hostedChannels.set(cleanCode, entry);
 
@@ -464,44 +995,33 @@
               bc.onmessage = (ev) => {
                 const payload = ev.data;
                 if (!payload || payload.kind !== 'client' || !payload.clientId || !payload.msg) return;
-                handleHostedRemoteAction(cleanCode, payload.clientId, payload.msg, (replyMsg) => {
+                handleHostedRemoteAction(cleanCode, payload.clientId, 'bc', payload.msg, (replyMsg) => {
                   try {
                     bc.postMessage({ kind: 'direct', targetClientId: payload.clientId, msg: replyMsg });
                   } catch {}
                 });
               };
-            } catch {
-              // Ignore BroadcastChannel unavailability in restricted origins
-            }
+            } catch {}
           }
 
-          getPeerModule().then((mod) => {
-            if (!mod?.Peer || !hostedChannels.has(cleanCode)) return;
-            try {
-              const peer = new mod.Peer(`crown-square-${cleanCode}`);
-              entry.peer = peer;
-              peer.on('connection', (conn) => {
-                const clientId = conn.peer || Math.random().toString(36).slice(2);
-                entry.conns.set(clientId, conn);
-                conn.on('data', (payload) => {
-                  if (!payload || payload.kind !== 'client' || !payload.msg) return;
-                  handleHostedRemoteAction(cleanCode, clientId, payload.msg, (replyMsg) => {
-                    try {
-                      if (conn.open) conn.send({ kind: 'direct', targetClientId: clientId, msg: replyMsg });
-                    } catch {}
-                  });
-                });
-                conn.on('close', () => {
-                  entry.conns.delete(clientId);
+          mqttRelay
+            .subscribe(c2hTopic, (payload) => {
+              if (!payload || payload.kind !== 'client' || !payload.clientId || !payload.msg) return;
+              handleHostedRemoteAction(cleanCode, payload.clientId, 'mqtt', payload.msg, (replyMsg) => {
+                mqttRelay.publish(h2cTopic, {
+                  kind: 'direct',
+                  targetClientId: payload.clientId,
+                  msg: replyMsg,
                 });
               });
-              peer.on('error', () => {
-                // Non-fatal: local & same-browser play continues working
-              });
-            } catch {
-              // Ignore WebRTC/PeerJS initialization failures in strict sandboxes
-            }
-          });
+            })
+            .then((unsub) => {
+              if (!hostedChannels.has(cleanCode)) {
+                unsub();
+                return;
+              }
+              entry.unsubMqtt = unsub;
+            });
         }
 
         function detachClient(sock) {
@@ -538,80 +1058,20 @@
           const cleanCode = normalizeRoomCode(code);
           const meta = localClients.get(sock);
           if (!meta) return;
-          const clientId = `guest-${Math.random().toString(36).slice(2)}`;
-          let settled = false;
-          let activeSend = null;
-          const closeFns = [];
-
-          const timeoutTimer = setTimeout(() => {
-            if (!settled) {
-              settled = true;
+          meta.remoteTransport = createRelayGuestClient(
+            mqttRelay,
+            cleanCode,
+            initialJoinMsg,
+            (msg) => deliverToLocalSocket(sock, msg),
+            () => {
+              meta.remoteTransport = null;
               deliverToLocalSocket(sock, {
                 type: 'room:error',
                 code: cleanCode,
-                message: 'Room not found. Share this page URL or host a room in this session.',
+                message: 'Room not found. Make sure the host still has this room open.',
               });
             }
-          }, 5000);
-
-          const handleIncoming = (payload) => {
-            if (!payload || !payload.msg) return;
-            if (payload.kind === 'direct' && payload.targetClientId !== clientId) return;
-            if (!settled) {
-              settled = true;
-              clearTimeout(timeoutTimer);
-            }
-            deliverToLocalSocket(sock, payload.msg);
-          };
-
-          meta.remoteTransport = {
-            send: (m) => {
-              if (activeSend) activeSend(m);
-            },
-            close: () => {
-              clearTimeout(timeoutTimer);
-              for (const fn of closeFns) {
-                try {
-                  fn();
-                } catch {}
-              }
-            },
-          };
-
-          if (typeof BroadcastChannel !== 'undefined') {
-            try {
-              const bc = new BroadcastChannel(`crown-square-room-${cleanCode}`);
-              bc.onmessage = (ev) => {
-                if (!activeSend) {
-                  activeSend = (m) => bc.postMessage({ kind: 'client', clientId, msg: m });
-                }
-                handleIncoming(ev.data);
-              };
-              bc.postMessage({ kind: 'client', clientId, msg: initialJoinMsg });
-              closeFns.push(() => bc.close());
-            } catch {}
-          }
-
-          getPeerModule().then((mod) => {
-            if (!mod?.Peer || settled) return;
-            try {
-              const peer = new mod.Peer();
-              closeFns.push(() => peer.destroy());
-              peer.on('open', () => {
-                if (settled) return;
-                const conn = peer.connect(`crown-square-${cleanCode}`, { reliable: true });
-                conn.on('open', () => {
-                  if (!activeSend) {
-                    activeSend = (m) => conn.send({ kind: 'client', clientId, msg: m });
-                  }
-                  conn.send({ kind: 'client', clientId, msg: initialJoinMsg });
-                });
-                conn.on('data', (data) => handleIncoming(data));
-                conn.on('error', () => {});
-              });
-              peer.on('error', () => {});
-            } catch {}
-          });
+          );
         }
 
         function handleLocalMessage(sock, raw) {
@@ -992,10 +1452,11 @@
           }
         }
 
-        window.WebSocket = VirtualWebSocket;
+        installCustomWebSocket(VirtualWebSocket);
       }
 
       async function bootstrap() {
+        const mqttRelay = createMqttRelay();
         const [{ transform }, lexer, backendOnline] = await Promise.all([
           import(/* @vite-ignore */ SUCRASE_CDN),
           import(/* @vite-ignore */ LEXER_CDN),
@@ -1077,6 +1538,15 @@
             rewritten = rewritten.slice(0, rep.start) + rep.text + rewritten.slice(rep.end);
           }
 
+          if (
+            /\bWebSocket\b/.test(rewritten) &&
+            !/\b(class|function)\s+WebSocket\b/.test(rewritten)
+          ) {
+            rewritten =
+              `const WebSocket = globalThis.__CrownSquareWebSocket || globalThis.WebSocket;\n` +
+              rewritten;
+          }
+
           const blobUrl = URL.createObjectURL(
             new Blob([rewritten], { type: 'text/javascript' })
           );
@@ -1084,18 +1554,24 @@
           return blobUrl;
         }
 
-        if (!backendOnline) {
-          const [roomMgrUrl, variantRoomMgrUrl, chessLogicUrl] = await Promise.all([
+        const chessLogicUrl = await compileModule('src/shared/chessLogic.ts');
+        const { normalizeRoomCode } = await import(/* @vite-ignore */ chessLogicUrl);
+
+        if (backendOnline) {
+          installHybridBackendBridge(mqttRelay, normalizeRoomCode);
+        } else {
+          const [roomMgrUrl, variantRoomMgrUrl] = await Promise.all([
             compileModule('src/server/roomManager.ts'),
             compileModule('src/server/variantRoomManager.ts'),
-            compileModule('src/shared/chessLogic.ts'),
           ]);
-          const [{ RoomManager }, { VariantRoomManager }, { normalizeRoomCode }] = await Promise.all([
+          const [{ RoomManager }, { VariantRoomManager }] = await Promise.all([
             import(/* @vite-ignore */ roomMgrUrl),
             import(/* @vite-ignore */ variantRoomMgrUrl),
-            import(/* @vite-ignore */ chessLogicUrl),
           ]);
-          installVirtualWebSocketBridge({ RoomManager, VariantRoomManager, normalizeRoomCode });
+          installVirtualWebSocketBridge(
+            { RoomManager, VariantRoomManager, normalizeRoomCode },
+            mqttRelay
+          );
         }
 
         const entryUrl = await compileModule('src/main.tsx');
