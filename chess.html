@@ -6427,7 +6427,258 @@ var P2pRoomHostRouter = class {
   }
 };
 
+// src/utils/wssRelay.ts
+var textEncoder = new TextEncoder();
+var textDecoder = new TextDecoder();
+function encodeVarInt(len) {
+  const bytes = [];
+  let x = len;
+  do {
+    let encodedByte = x & 127;
+    x >>>= 7;
+    if (x > 0) encodedByte |= 128;
+    bytes.push(encodedByte);
+  } while (x > 0);
+  return bytes;
+}
+function encodeUtf8String(str) {
+  const utf8 = textEncoder.encode(str);
+  const out = new Uint8Array(2 + utf8.length);
+  out[0] = utf8.length >> 8 & 255;
+  out[1] = utf8.length & 255;
+  out.set(utf8, 2);
+  return out;
+}
+function encodeMqttConnect(clientId, keepAliveSec = 60) {
+  const protoName = encodeUtf8String("MQTT");
+  const clientIdField = encodeUtf8String(clientId);
+  const remainingLength = protoName.length + 4 + clientIdField.length;
+  const remBytes = encodeVarInt(remainingLength);
+  const packet = new Uint8Array(new ArrayBuffer(1 + remBytes.length + remainingLength));
+  let offset = 0;
+  packet[offset++] = 16;
+  packet.set(remBytes, offset);
+  offset += remBytes.length;
+  packet.set(protoName, offset);
+  offset += protoName.length;
+  packet[offset++] = 4;
+  packet[offset++] = 2;
+  packet[offset++] = keepAliveSec >> 8 & 255;
+  packet[offset++] = keepAliveSec & 255;
+  packet.set(clientIdField, offset);
+  return packet;
+}
+function encodeMqttSubscribe(packetId, topic) {
+  const topicField = encodeUtf8String(topic);
+  const remainingLength = 2 + topicField.length + 1;
+  const remBytes = encodeVarInt(remainingLength);
+  const packet = new Uint8Array(new ArrayBuffer(1 + remBytes.length + remainingLength));
+  let offset = 0;
+  packet[offset++] = 130;
+  packet.set(remBytes, offset);
+  offset += remBytes.length;
+  packet[offset++] = packetId >> 8 & 255;
+  packet[offset++] = packetId & 255;
+  packet.set(topicField, offset);
+  offset += topicField.length;
+  packet[offset] = 0;
+  return packet;
+}
+function encodeMqttPublish(topic, payload) {
+  const topicField = encodeUtf8String(topic);
+  const payloadBytes = textEncoder.encode(payload);
+  const remainingLength = topicField.length + payloadBytes.length;
+  const remBytes = encodeVarInt(remainingLength);
+  const packet = new Uint8Array(new ArrayBuffer(1 + remBytes.length + remainingLength));
+  let offset = 0;
+  packet[offset++] = 48;
+  packet.set(remBytes, offset);
+  offset += remBytes.length;
+  packet.set(topicField, offset);
+  offset += topicField.length;
+  packet.set(payloadBytes, offset);
+  return packet;
+}
+function encodeMqttPingreq() {
+  const out = new Uint8Array(new ArrayBuffer(2));
+  out[0] = 192;
+  out[1] = 0;
+  return out;
+}
+function decodeMqttPackets(buffer) {
+  const packets = [];
+  let offset = 0;
+  while (offset < buffer.length) {
+    const header = buffer[offset];
+    const packetType = header & 240;
+    let multiplier = 1;
+    let remainingLength = 0;
+    let lenBytes = 0;
+    let incomplete = false;
+    while (true) {
+      if (offset + 1 + lenBytes >= buffer.length) {
+        incomplete = true;
+        break;
+      }
+      const encodedByte = buffer[offset + 1 + lenBytes];
+      remainingLength += (encodedByte & 127) * multiplier;
+      lenBytes += 1;
+      if ((encodedByte & 128) === 0) break;
+      multiplier *= 128;
+      if (lenBytes > 4) {
+        return { packets, rest: new Uint8Array(0) };
+      }
+    }
+    if (incomplete) break;
+    const totalLen = 1 + lenBytes + remainingLength;
+    if (offset + totalLen > buffer.length) break;
+    const bodyStart = offset + 1 + lenBytes;
+    const bodyEnd = bodyStart + remainingLength;
+    if (packetType === 48) {
+      const qos = header >> 1 & 3;
+      if (remainingLength >= 2) {
+        const topicLen = buffer[bodyStart] << 8 | buffer[bodyStart + 1];
+        const topicStart = bodyStart + 2;
+        const topicEnd = topicStart + topicLen;
+        const payloadStart = topicEnd + (qos > 0 ? 2 : 0);
+        if (payloadStart <= bodyEnd) {
+          const topic = textDecoder.decode(buffer.subarray(topicStart, topicEnd));
+          const payload = textDecoder.decode(buffer.subarray(payloadStart, bodyEnd));
+          packets.push({ type: "publish", topic, payload });
+        }
+      }
+    } else if (packetType === 32) {
+      packets.push({ type: "connack", packetType });
+    } else if (packetType === 144) {
+      packets.push({ type: "suback", packetType });
+    } else if (packetType === 208) {
+      packets.push({ type: "pingresp", packetType });
+    } else {
+      packets.push({ type: "other", packetType });
+    }
+    offset += totalLen;
+  }
+  return {
+    packets,
+    rest: offset < buffer.length ? buffer.slice(offset) : new Uint8Array(0)
+  };
+}
+var DEFAULT_MQTT_BROKERS = [
+  "wss://broker.emqx.io:8084/mqtt",
+  "wss://broker.hivemq.com:8884/mqtt"
+];
+var WssMqttRelay = class {
+  ws = null;
+  subscribeTopic;
+  onMessage;
+  onReady;
+  closed = false;
+  ready = false;
+  rxBuffer = new Uint8Array(0);
+  pendingPublishes = [];
+  pingTimer = null;
+  brokerIndex = 0;
+  constructor(opts) {
+    this.subscribeTopic = opts.subscribeTopic;
+    this.onMessage = opts.onMessage;
+    this.onReady = opts.onReady;
+    this.connect();
+  }
+  publish(topic, payload) {
+    if (this.closed) return;
+    if (this.ready && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(encodeMqttPublish(topic, payload));
+    } else {
+      this.pendingPublishes.push({ topic, payload });
+    }
+  }
+  close() {
+    this.closed = true;
+    this.ready = false;
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    try {
+      this.ws?.close();
+    } catch {
+    }
+    this.ws = null;
+  }
+  connect() {
+    if (this.closed) return;
+    const brokerUrl = DEFAULT_MQTT_BROKERS[this.brokerIndex % DEFAULT_MQTT_BROKERS.length];
+    let ws;
+    try {
+      ws = new WebSocket(brokerUrl, "mqtt");
+    } catch {
+      return;
+    }
+    ws.binaryType = "arraybuffer";
+    this.ws = ws;
+    this.rxBuffer = new Uint8Array(0);
+    ws.onopen = () => {
+      if (this.closed) {
+        ws.close();
+        return;
+      }
+      const cid = `cns-${Math.random().toString(36).slice(2, 10)}`;
+      ws.send(encodeMqttConnect(cid, 60));
+      this.pingTimer = window.setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(encodeMqttPingreq());
+        }
+      }, 25e3);
+    };
+    ws.onmessage = (ev) => {
+      if (this.closed) return;
+      const chunk = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : textEncoder.encode(String(ev.data ?? ""));
+      const merged = new Uint8Array(this.rxBuffer.length + chunk.length);
+      merged.set(this.rxBuffer, 0);
+      merged.set(chunk, this.rxBuffer.length);
+      const { packets, rest } = decodeMqttPackets(merged);
+      this.rxBuffer = rest;
+      for (const pkt of packets) {
+        if (pkt.type === "connack") {
+          ws.send(encodeMqttSubscribe(1, this.subscribeTopic));
+        } else if (pkt.type === "suback") {
+          this.ready = true;
+          while (this.pendingPublishes.length > 0 && ws.readyState === WebSocket.OPEN) {
+            const item = this.pendingPublishes.shift();
+            if (item) {
+              ws.send(encodeMqttPublish(item.topic, item.payload));
+            }
+          }
+          this.onReady?.();
+        } else if (pkt.type === "publish") {
+          this.onMessage(pkt.topic, pkt.payload);
+        }
+      }
+    };
+    ws.onclose = () => {
+      this.ready = false;
+      if (this.pingTimer !== null) {
+        window.clearInterval(this.pingTimer);
+        this.pingTimer = null;
+      }
+      if (!this.closed) {
+        this.brokerIndex += 1;
+        window.setTimeout(() => this.connect(), 1e3);
+      }
+    };
+  }
+};
+
 // src/utils/hybridTransport.ts
+var PEER_OPTIONS = {
+  debug: 0,
+  config: {
+    iceServers: [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" }
+    ]
+  }
+};
 function getPeerConstructor() {
   const w = window;
   return typeof w.Peer === "function" ? w.Peer : null;
@@ -6438,6 +6689,12 @@ function makeGuestId() {
   }
   return `guest-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
+function roomReqTopic(code) {
+  return `cns-chess/v1/room/${code}/req`;
+}
+function roomResTopic(code) {
+  return `cns-chess/v1/room/${code}/res`;
+}
 var ChessRoomTransport = class {
   opts;
   mode = null;
@@ -6446,20 +6703,33 @@ var ChessRoomTransport = class {
   ws = null;
   reconnectTimer = null;
   pendingQueue = [];
-  // P2P host state
+  pendingWsCreate = false;
+  pendingWsJoin = null;
+  pendingWsJoinCode = null;
+  // Bridge: AI Studio creator exposes its `/ws` room via WssMqttRelay + PeerJS
+  wsBridgeCode = null;
+  wsBridgeRelay = null;
+  wsBridgePeer = null;
+  wsBridgeSockets = /* @__PURE__ */ new Map();
+  wsBridgeCleanups = /* @__PURE__ */ new Set();
+  // Pure P2P host state (when no `/ws` server exists)
   hostRouter;
   hostingCode = null;
   hostChannel = null;
+  hostRelay = null;
   hostPeer = null;
   hostClockTimer = null;
   hostBotTimers = /* @__PURE__ */ new Map();
-  // P2P guest state
+  // P2P guest state (used in pure P2P mode OR when WS falls back to remote P2P/WSS)
   guestId = makeGuestId();
   guestCode = null;
   guestChannel = null;
+  guestRelay = null;
   guestPeer = null;
   guestConn = null;
   guestActiveVia = null;
+  guestWssDelayTimer = null;
+  guestPeerDelayTimer = null;
   guestJoinTimer = null;
   constructor(opts) {
     this.opts = opts;
@@ -6471,7 +6741,37 @@ var ChessRoomTransport = class {
     this.detectAndConnect();
   }
   send(msg) {
+    if (this.guestCode) {
+      if (msg.type === "room:create" || msg.type === "variant:create") {
+        this.teardownGuest();
+      } else if (msg.type === "room:leave" || msg.type === "variant:leave") {
+        this.sendToHostAsGuest(msg);
+        this.teardownGuest();
+        return;
+      } else if (msg.type === "room:join" || msg.type === "variant:join") {
+        this.teardownGuest();
+      } else {
+        this.sendToHostAsGuest(msg);
+        return;
+      }
+    }
     if (this.mode === "ws") {
+      if (msg.type === "room:create" || msg.type === "variant:create") {
+        this.teardownWsBridgeHost();
+        this.pendingWsCreate = true;
+        this.pendingWsJoin = null;
+        this.pendingWsJoinCode = null;
+      } else if (msg.type === "room:join" || msg.type === "variant:join") {
+        this.teardownWsBridgeHost();
+        this.pendingWsCreate = false;
+        this.pendingWsJoin = msg;
+        this.pendingWsJoinCode = normalizeRoomCode(msg.code || "");
+      } else if (msg.type === "room:leave" || msg.type === "variant:leave") {
+        this.teardownWsBridgeHost();
+        this.pendingWsCreate = false;
+        this.pendingWsJoin = null;
+        this.pendingWsJoinCode = null;
+      }
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify(msg));
       } else {
@@ -6493,8 +6793,13 @@ var ChessRoomTransport = class {
     }
     this.ws?.close();
     this.ws = null;
+    this.teardownWsBridgeHost();
     this.teardownHost();
     this.teardownGuest();
+  }
+  getWsUrl() {
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${protocol}//${window.location.host}/ws`;
   }
   async detectAndConnect() {
     if (this.closed) return;
@@ -6536,21 +6841,47 @@ var ChessRoomTransport = class {
   }
   connectWebSocket() {
     if (this.closed) return;
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
-    const ws = new WebSocket(wsUrl);
+    const ws = new WebSocket(this.getWsUrl());
     this.ws = ws;
     ws.onopen = () => {
       this.opts.onStatusChange(true, "ws");
       this.flushQueue();
-      this.opts.onOpen("ws");
+      if (!this.guestCode) {
+        this.opts.onOpen("ws");
+      }
     };
     ws.onmessage = (event) => {
+      let parsed;
       try {
-        const parsed = JSON.parse(String(event.data));
-        this.opts.onMessage(parsed);
+        parsed = JSON.parse(String(event.data));
       } catch {
+        return;
       }
+      if (parsed.type === "room:joined" || parsed.type === "variant:joined") {
+        const wasCreate = this.pendingWsCreate;
+        this.pendingWsCreate = false;
+        this.pendingWsJoin = null;
+        this.pendingWsJoinCode = null;
+        if (wasCreate) {
+          this.startWsBridgeHost(parsed.code);
+        }
+        this.opts.onMessage(parsed);
+        return;
+      }
+      if ((parsed.type === "room:error" || parsed.type === "variant:error") && this.pendingWsJoin && this.pendingWsJoinCode) {
+        const errCode = normalizeRoomCode(parsed.code || this.pendingWsJoinCode);
+        const isNotFound = parsed.message.toLowerCase().includes("not found");
+        if (isNotFound && errCode === this.pendingWsJoinCode) {
+          const joinMsg = this.pendingWsJoin;
+          this.pendingWsJoin = null;
+          this.pendingWsJoinCode = null;
+          this.startGuestJoin(errCode, joinMsg);
+          return;
+        }
+        this.pendingWsJoin = null;
+        this.pendingWsJoinCode = null;
+      }
+      this.opts.onMessage(parsed);
     };
     ws.onclose = () => {
       this.opts.onStatusChange(false, "ws");
@@ -6559,7 +6890,142 @@ var ChessRoomTransport = class {
       }
     };
   }
-  // ---------------- Serverless P2P Mode (PeerJS + BroadcastChannel) ----------------
+  // ---------------- WebSocket <-> Remote WSS/PeerJS Bridge ----------------
+  forwardToBridgedWs(guestId, msg, replyFn) {
+    let entry = this.wsBridgeSockets.get(guestId);
+    if (!entry) {
+      const bridgeWs = new WebSocket(this.getWsUrl());
+      entry = { ws: bridgeWs, queue: [] };
+      this.wsBridgeSockets.set(guestId, entry);
+      bridgeWs.onopen = () => {
+        const cur = this.wsBridgeSockets.get(guestId);
+        if (!cur) return;
+        while (cur.queue.length > 0 && cur.ws.readyState === WebSocket.OPEN) {
+          const item = cur.queue.shift();
+          if (item) cur.ws.send(item);
+        }
+      };
+      bridgeWs.onmessage = (ev) => {
+        try {
+          const reply = JSON.parse(String(ev.data));
+          replyFn(reply);
+        } catch {
+        }
+      };
+      bridgeWs.onclose = () => {
+        this.wsBridgeSockets.delete(guestId);
+      };
+    }
+    const payload = JSON.stringify(msg);
+    if (entry.ws.readyState === WebSocket.OPEN) {
+      entry.ws.send(payload);
+    } else if (entry.ws.readyState === WebSocket.CONNECTING) {
+      entry.queue.push(payload);
+    }
+    if (msg.type === "room:leave" || msg.type === "variant:leave") {
+      try {
+        entry.ws.close();
+      } catch {
+      }
+      this.wsBridgeSockets.delete(guestId);
+    }
+  }
+  startWsBridgeHost(code) {
+    const clean = normalizeRoomCode(code);
+    if (!clean || this.wsBridgeCode === clean) return;
+    this.teardownWsBridgeHost();
+    this.wsBridgeCode = clean;
+    const reqTopic = roomReqTopic(clean);
+    const resTopic = roomResTopic(clean);
+    this.wsBridgeRelay = new WssMqttRelay({
+      subscribeTopic: reqTopic,
+      onMessage: (_topic, payload) => {
+        let env;
+        try {
+          env = JSON.parse(payload);
+        } catch {
+          return;
+        }
+        if (!env || env.kind !== "cns-req") return;
+        const gId = env.guestId;
+        this.forwardToBridgedWs(gId, env.msg, (reply) => {
+          this.wsBridgeRelay?.publish(
+            resTopic,
+            JSON.stringify({ kind: "cns-res", targetGuestId: gId, msg: reply })
+          );
+        });
+      }
+    });
+    const PeerCtor = getPeerConstructor();
+    if (PeerCtor) {
+      try {
+        const peer = new PeerCtor(`cns-room-${clean}`, PEER_OPTIONS);
+        this.wsBridgePeer = peer;
+        peer.on("connection", (rawConn) => {
+          const conn = rawConn;
+          const connKey = `peer:${makeGuestId()}`;
+          let lastGuestId = connKey;
+          const cleanup = () => {
+            this.wsBridgeCleanups.delete(cleanup);
+            const entry = this.wsBridgeSockets.get(connKey);
+            if (entry) {
+              try {
+                entry.ws.close();
+              } catch {
+              }
+              this.wsBridgeSockets.delete(connKey);
+            }
+            try {
+              conn.close();
+            } catch {
+            }
+          };
+          this.wsBridgeCleanups.add(cleanup);
+          conn.on("data", (rawData) => {
+            const env = rawData;
+            if (!env || env.kind !== "cns-req") return;
+            lastGuestId = env.guestId;
+            this.forwardToBridgedWs(connKey, env.msg, (reply) => {
+              if (conn.open) {
+                conn.send({
+                  kind: "cns-res",
+                  targetGuestId: lastGuestId,
+                  msg: reply
+                });
+              }
+            });
+          });
+          conn.on("close", cleanup);
+          conn.on("error", cleanup);
+        });
+        peer.on("error", () => {
+        });
+      } catch {
+      }
+    }
+  }
+  teardownWsBridgeHost() {
+    this.wsBridgeRelay?.close();
+    this.wsBridgeRelay = null;
+    for (const cleanup of Array.from(this.wsBridgeCleanups)) {
+      cleanup();
+    }
+    this.wsBridgeCleanups.clear();
+    for (const entry of this.wsBridgeSockets.values()) {
+      try {
+        entry.ws.close();
+      } catch {
+      }
+    }
+    this.wsBridgeSockets.clear();
+    try {
+      this.wsBridgePeer?.destroy();
+    } catch {
+    }
+    this.wsBridgePeer = null;
+    this.wsBridgeCode = null;
+  }
+  // ---------------- Serverless P2P Mode (BroadcastChannel + WssMqttRelay + PeerJS) ----------------
   scheduleHostVariantBot(code) {
     const clean = normalizeRoomCode(code);
     if (this.hostBotTimers.has(clean)) return;
@@ -6581,6 +7047,8 @@ var ChessRoomTransport = class {
     this.hostBotTimers.clear();
     this.hostChannel?.close();
     this.hostChannel = null;
+    this.hostRelay?.close();
+    this.hostRelay = null;
     try {
       this.hostPeer?.destroy();
     } catch {
@@ -6589,12 +7057,22 @@ var ChessRoomTransport = class {
     this.hostingCode = null;
   }
   teardownGuest() {
+    if (this.guestWssDelayTimer !== null) {
+      window.clearTimeout(this.guestWssDelayTimer);
+      this.guestWssDelayTimer = null;
+    }
+    if (this.guestPeerDelayTimer !== null) {
+      window.clearTimeout(this.guestPeerDelayTimer);
+      this.guestPeerDelayTimer = null;
+    }
     if (this.guestJoinTimer !== null) {
       window.clearTimeout(this.guestJoinTimer);
       this.guestJoinTimer = null;
     }
     this.guestChannel?.close();
     this.guestChannel = null;
+    this.guestRelay?.close();
+    this.guestRelay = null;
     try {
       this.guestConn?.close();
     } catch {
@@ -6628,10 +7106,35 @@ var ChessRoomTransport = class {
         );
       };
     }
+    const reqTopic = roomReqTopic(code);
+    const resTopic = roomResTopic(code);
+    this.hostRelay = new WssMqttRelay({
+      subscribeTopic: reqTopic,
+      onMessage: (_topic, payload) => {
+        let data;
+        try {
+          data = JSON.parse(payload);
+        } catch {
+          return;
+        }
+        if (!data || data.kind !== "cns-req") return;
+        const gId = data.guestId;
+        this.hostRouter.handleMessage(
+          gId,
+          (reply) => {
+            this.hostRelay?.publish(
+              resTopic,
+              JSON.stringify({ kind: "cns-res", targetGuestId: gId, msg: reply })
+            );
+          },
+          data.msg
+        );
+      }
+    });
     const PeerCtor = getPeerConstructor();
     if (PeerCtor) {
       try {
-        const peer = new PeerCtor(`cns-room-${code}`, { debug: 0 });
+        const peer = new PeerCtor(`cns-room-${code}`, PEER_OPTIONS);
         this.hostPeer = peer;
         peer.on("connection", (rawConn) => {
           const conn = rawConn;
@@ -6674,19 +7177,45 @@ var ChessRoomTransport = class {
     const currentGuestId = this.guestId;
     let joinedAck = false;
     const handleReply = (via, msg) => {
+      if (this.guestCode !== code) return;
+      if (joinedAck && this.guestActiveVia && this.guestActiveVia !== via) {
+        return;
+      }
       if (!joinedAck && (msg.type === "room:joined" || msg.type === "variant:joined")) {
         joinedAck = true;
         this.guestActiveVia = via;
+        if (this.guestWssDelayTimer !== null) {
+          window.clearTimeout(this.guestWssDelayTimer);
+          this.guestWssDelayTimer = null;
+        }
+        if (this.guestPeerDelayTimer !== null) {
+          window.clearTimeout(this.guestPeerDelayTimer);
+          this.guestPeerDelayTimer = null;
+        }
         if (this.guestJoinTimer !== null) {
           window.clearTimeout(this.guestJoinTimer);
           this.guestJoinTimer = null;
+        }
+        if (via !== "bc") {
+          this.guestChannel?.close();
+          this.guestChannel = null;
+        }
+        if (via !== "wss") {
+          this.guestRelay?.close();
+          this.guestRelay = null;
+        }
+        if (via !== "peer") {
+          try {
+            this.guestConn?.close();
+            this.guestPeer?.destroy();
+          } catch {
+          }
+          this.guestConn = null;
+          this.guestPeer = null;
         }
       } else if (!joinedAck && (msg.type === "room:error" || msg.type === "variant:error")) {
         joinedAck = true;
-        if (this.guestJoinTimer !== null) {
-          window.clearTimeout(this.guestJoinTimer);
-          this.guestJoinTimer = null;
-        }
+        this.teardownGuest();
       }
       this.opts.onMessage(msg);
     };
@@ -6705,10 +7234,36 @@ var ChessRoomTransport = class {
       };
       bc.postMessage(envelope);
     }
-    const PeerCtor = getPeerConstructor();
-    if (PeerCtor) {
+    this.guestWssDelayTimer = window.setTimeout(() => {
+      if (joinedAck || this.guestCode !== code) return;
+      const reqTopic = roomReqTopic(code);
+      const resTopic = roomResTopic(code);
+      const relay = new WssMqttRelay({
+        subscribeTopic: resTopic,
+        onReady: () => {
+          if (!joinedAck && this.guestCode === code) {
+            relay.publish(reqTopic, JSON.stringify(envelope));
+          }
+        },
+        onMessage: (_topic, payload) => {
+          let data;
+          try {
+            data = JSON.parse(payload);
+          } catch {
+            return;
+          }
+          if (!data || data.kind !== "cns-res" || data.targetGuestId !== currentGuestId) return;
+          handleReply("wss", data.msg);
+        }
+      });
+      this.guestRelay = relay;
+    }, typeof BroadcastChannel !== "undefined" ? 120 : 0);
+    this.guestPeerDelayTimer = window.setTimeout(() => {
+      if (joinedAck || this.guestCode !== code) return;
+      const PeerCtor = getPeerConstructor();
+      if (!PeerCtor) return;
       try {
-        const peer = new PeerCtor(void 0, { debug: 0 });
+        const peer = new PeerCtor(void 0, PEER_OPTIONS);
         this.guestPeer = peer;
         let retries = 0;
         const attemptConnect = () => {
@@ -6723,31 +7278,29 @@ var ChessRoomTransport = class {
           conn.on("data", (rawData) => {
             const data = rawData;
             if (!data || data.kind !== "cns-res") return;
-            if (joinedAck && this.guestActiveVia === "bc") return;
             handleReply("peer", data.msg);
           });
         };
-        peer.on("open", () => {
-          attemptConnect();
-        });
+        peer.on("open", attemptConnect);
         peer.on("error", () => {
-          if (!joinedAck && this.guestCode === code && retries < 3) {
+          if (!joinedAck && this.guestCode === code && retries < 2) {
             retries += 1;
             window.setTimeout(attemptConnect, 900);
           }
         });
       } catch {
       }
-    }
+    }, 3e3);
     this.guestJoinTimer = window.setTimeout(() => {
       if (!joinedAck && this.guestCode === code) {
+        this.teardownGuest();
         this.opts.onMessage({
-          type: "room:error",
+          type: joinMsg.type === "variant:join" ? "variant:error" : "room:error",
           code,
           message: `Room "${code}" not found or host is offline.`
         });
       }
-    }, 8e3);
+    }, 8500);
   }
   handleP2pOutgoing(msg) {
     if (msg.type === "room:create" || msg.type === "variant:create") {
@@ -6793,13 +7346,18 @@ var ChessRoomTransport = class {
   }
   sendToHostAsGuest(msg) {
     const env = { kind: "cns-req", guestId: this.guestId, msg };
-    if (this.guestActiveVia === "peer" && this.guestConn?.open) {
-      this.guestConn.send(env);
-    } else if (this.guestActiveVia === "bc" && this.guestChannel) {
+    if (this.guestActiveVia === "bc" && this.guestChannel) {
       this.guestChannel.postMessage(env);
+    } else if (this.guestActiveVia === "wss" && this.guestRelay && this.guestCode) {
+      this.guestRelay.publish(roomReqTopic(this.guestCode), JSON.stringify(env));
+    } else if (this.guestActiveVia === "peer" && this.guestConn?.open) {
+      this.guestConn.send(env);
     } else {
-      if (this.guestConn?.open) this.guestConn.send(env);
       this.guestChannel?.postMessage(env);
+      if (this.guestRelay && this.guestCode) {
+        this.guestRelay.publish(roomReqTopic(this.guestCode), JSON.stringify(env));
+      }
+      if (this.guestConn?.open) this.guestConn.send(env);
     }
   }
 };
