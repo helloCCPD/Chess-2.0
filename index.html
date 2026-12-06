@@ -75,6 +75,8 @@
         'src/variants/twoPlayerVariants.ts',
         'src/variants/variantAi.ts',
         'src/variants/variantTypes.ts',
+        'src/server/roomManager.ts',
+        'src/server/variantRoomManager.ts',
       ];
 
       const NPM_CDN_MAP = {
@@ -90,6 +92,21 @@
       const TAILWIND_BROWSER_CDN = 'https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4';
       const SUCRASE_CDN = 'https://cdn.jsdelivr.net/npm/sucrase@3.35.0/+esm';
       const LEXER_CDN = 'https://cdn.jsdelivr.net/npm/es-module-lexer@1.6.0/+esm';
+      const PEERJS_CDN = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/+esm';
+
+      // Safely guard history.replaceState in sandboxed / srcdoc / Google Docs HTML viewers
+      try {
+        const origReplaceState = window.history.replaceState.bind(window.history);
+        window.history.replaceState = function (data, unused, url) {
+          try {
+            return origReplaceState(data, unused, url);
+          } catch {
+            return undefined;
+          }
+        };
+      } catch {
+        // Ignore non-writable history
+      }
 
       function normalizePosixPath(parts) {
         const stack = [];
@@ -144,10 +161,845 @@
         });
       }
 
+      async function hasLiveBackend() {
+        try {
+          const params = new URLSearchParams(window.location.search);
+          if (params.get('standalone') === '1') return false;
+        } catch {
+          // Ignore URLSearchParams errors
+        }
+        if (!window.location.host || !window.location.protocol.startsWith('http')) {
+          return false;
+        }
+        const host = window.location.hostname.toLowerCase();
+        if (
+          host === 'docs.google.com' ||
+          host === 'drive.google.com' ||
+          host === 'sites.google.com' ||
+          host === 'script.google.com' ||
+          host.endsWith('.googleusercontent.com') ||
+          host.endsWith('.github.io') ||
+          host.endsWith('.pages.dev')
+        ) {
+          return false;
+        }
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 1200);
+          const res = await fetch('/api/health', { signal: controller.signal });
+          clearTimeout(timer);
+          if (!res.ok) return false;
+          const data = await res.json();
+          return Boolean(data && data.ok);
+        } catch {
+          return false;
+        }
+      }
+
+      function installVirtualWebSocketBridge({ RoomManager, VariantRoomManager, normalizeRoomCode }) {
+        const NativeWebSocket = window.WebSocket;
+        const roomManager = new RoomManager();
+        const variantRoomManager = new VariantRoomManager(Math.random, (code) =>
+          roomManager.hasRoom(code)
+        );
+
+        const localClients = new Map();
+        const variantBotTimers = new Map();
+        const hostedChannels = new Map(); // code -> { bc, peer, conns: Map<clientId, DataConnection> }
+        let peerModPromise = null;
+
+        function getPeerModule() {
+          if (!peerModPromise) {
+            peerModPromise = import(/* @vite-ignore */ PEERJS_CDN).catch(() => null);
+          }
+          return peerModPromise;
+        }
+
+        function deliverToLocalSocket(sock, msg) {
+          if (sock.readyState !== 1) return;
+          const payload = JSON.stringify(msg);
+          queueMicrotask(() => {
+            if (sock.readyState === 1) {
+              sock._emit('message', new MessageEvent('message', { data: payload }));
+            }
+          });
+        }
+
+        function broadcastRoom(code) {
+          const snapshot = roomManager.getSnapshot(code);
+          if (!snapshot) return;
+          const msg = { type: 'room:state', state: snapshot };
+          for (const [sock, meta] of localClients.entries()) {
+            if (meta.roomCode === snapshot.code) {
+              deliverToLocalSocket(sock, msg);
+            }
+          }
+          const hosted = hostedChannels.get(snapshot.code);
+          if (hosted) {
+            if (hosted.bc) {
+              try {
+                hosted.bc.postMessage({ kind: 'broadcast', msg });
+              } catch {}
+            }
+            for (const conn of hosted.conns.values()) {
+              try {
+                if (conn.open) conn.send({ kind: 'broadcast', msg });
+              } catch {}
+            }
+          }
+        }
+
+        function broadcastVariantRoom(code) {
+          const cleanCode = normalizeRoomCode(code);
+          if (!variantRoomManager.hasRoom(cleanCode)) return;
+          for (const [sock, meta] of localClients.entries()) {
+            if (meta.variantRoomCode === cleanCode) {
+              const snap = variantRoomManager.getSnapshot(cleanCode, meta.variantRole ?? undefined);
+              if (snap) {
+                deliverToLocalSocket(sock, { type: 'variant:state', state: snap });
+              }
+            }
+          }
+          const hosted = hostedChannels.get(cleanCode);
+          if (hosted) {
+            for (const [peerClientId, role] of hosted.roles.entries()) {
+              const snap = variantRoomManager.getSnapshot(cleanCode, role);
+              if (!snap) continue;
+              const msg = { type: 'variant:state', state: snap };
+              const conn = hosted.conns.get(peerClientId);
+              if (conn?.open) {
+                try {
+                  conn.send({ kind: 'direct', targetClientId: peerClientId, msg });
+                } catch {}
+              } else if (hosted.bc) {
+                try {
+                  hosted.bc.postMessage({ kind: 'direct', targetClientId: peerClientId, msg });
+                } catch {}
+              }
+            }
+          }
+        }
+
+        function scheduleVariantBotStepIfNeeded(code) {
+          const cleanCode = normalizeRoomCode(code);
+          if (!variantRoomManager.isBotTurn(cleanCode)) return;
+          if (variantBotTimers.has(cleanCode)) return;
+          const timer = setTimeout(() => {
+            variantBotTimers.delete(cleanCode);
+            const updated = variantRoomManager.stepBotTurnIfNeeded(cleanCode);
+            if (updated) {
+              broadcastVariantRoom(cleanCode);
+              scheduleVariantBotStepIfNeeded(cleanCode);
+            }
+          }, 350);
+          variantBotTimers.set(cleanCode, timer);
+        }
+
+        function handleHostedRemoteAction(code, clientId, msg, replyFn) {
+          const cleanCode = normalizeRoomCode(code);
+          const hosted = hostedChannels.get(cleanCode);
+          if (!hosted) return;
+
+          if (msg.type === 'room:join') {
+            if (!roomManager.hasRoom(cleanCode) && variantRoomManager.hasRoom(cleanCode)) {
+              const joinedVar = variantRoomManager.joinRoom({
+                code: cleanCode,
+                playerName: msg.playerName || 'Guest',
+                playerToken: msg.playerToken,
+              });
+              if (!joinedVar.ok) {
+                replyFn({ type: 'variant:error', code: cleanCode, message: joinedVar.error });
+                return;
+              }
+              hosted.tokens.set(clientId, joinedVar.data.playerToken);
+              hosted.roles.set(clientId, joinedVar.data.role);
+              replyFn({
+                type: 'variant:joined',
+                code: joinedVar.data.code,
+                role: joinedVar.data.role,
+                playerToken: joinedVar.data.playerToken,
+                state: joinedVar.data.snapshot,
+              });
+              broadcastVariantRoom(cleanCode);
+              scheduleVariantBotStepIfNeeded(cleanCode);
+              return;
+            }
+
+            const joined = roomManager.joinRoom({
+              code: cleanCode,
+              playerName: msg.playerName || 'Guest',
+              playerToken: msg.playerToken,
+            });
+            if (!joined.ok) {
+              replyFn({ type: 'room:error', code: cleanCode, message: joined.error });
+              return;
+            }
+            hosted.tokens.set(clientId, joined.data.playerToken);
+            replyFn({
+              type: 'room:joined',
+              code: joined.data.code,
+              role: joined.data.role,
+              playerToken: joined.data.playerToken,
+              state: joined.data.snapshot,
+            });
+            broadcastRoom(cleanCode);
+            return;
+          }
+
+          const token = hosted.tokens.get(clientId);
+          if (!token) return;
+
+          if (msg.type === 'room:move') {
+            const res = roomManager.makeMove({
+              code: cleanCode,
+              playerToken: token,
+              from: msg.from,
+              to: msg.to,
+              promotion: msg.promotion,
+            });
+            if (!res.ok) replyFn({ type: 'room:error', code: cleanCode, message: res.error });
+            else broadcastRoom(cleanCode);
+          } else if (msg.type === 'room:chat') {
+            const res = roomManager.sendChat({
+              code: cleanCode,
+              playerToken: token,
+              text: msg.text ?? '',
+              clientMsgId: msg.clientMsgId,
+            });
+            if (!res.ok) replyFn({ type: 'room:error', code: cleanCode, message: res.error });
+            else broadcastRoom(cleanCode);
+          } else if (msg.type === 'room:resign') {
+            const res = roomManager.resign(cleanCode, token);
+            if (!res.ok) replyFn({ type: 'room:error', code: cleanCode, message: res.error });
+            else broadcastRoom(cleanCode);
+          } else if (msg.type === 'room:draw_offer') {
+            const res = roomManager.offerDraw(cleanCode, token);
+            if (!res.ok) replyFn({ type: 'room:error', code: cleanCode, message: res.error });
+            else broadcastRoom(cleanCode);
+          } else if (msg.type === 'room:draw_respond') {
+            const res = roomManager.respondDraw(cleanCode, token, msg.accept);
+            if (!res.ok) replyFn({ type: 'room:error', code: cleanCode, message: res.error });
+            else broadcastRoom(cleanCode);
+          } else if (msg.type === 'room:rematch') {
+            const res = roomManager.requestRematch(cleanCode, token);
+            if (!res.ok) replyFn({ type: 'room:error', code: cleanCode, message: res.error });
+            else broadcastRoom(cleanCode);
+          } else if (msg.type === 'variant:join') {
+            const joined = variantRoomManager.joinRoom({
+              code: cleanCode,
+              playerName: msg.playerName || 'Guest',
+              playerToken: msg.playerToken,
+            });
+            if (!joined.ok) {
+              replyFn({ type: 'variant:error', code: cleanCode, message: joined.error });
+              return;
+            }
+            hosted.tokens.set(clientId, joined.data.playerToken);
+            hosted.roles.set(clientId, joined.data.role);
+            replyFn({
+              type: 'variant:joined',
+              code: joined.data.code,
+              role: joined.data.role,
+              playerToken: joined.data.playerToken,
+              state: joined.data.snapshot,
+            });
+            broadcastVariantRoom(cleanCode);
+            scheduleVariantBotStepIfNeeded(cleanCode);
+          } else if (msg.type === 'variant:move') {
+            const res = variantRoomManager.makeMove({
+              code: cleanCode,
+              playerToken: token,
+              move2P: msg.move2P,
+              move4P: msg.move4P,
+            });
+            if (!res.ok) replyFn({ type: 'variant:error', code: cleanCode, message: res.error });
+            else {
+              broadcastVariantRoom(cleanCode);
+              scheduleVariantBotStepIfNeeded(cleanCode);
+            }
+          } else if (msg.type === 'variant:spell') {
+            const res = variantRoomManager.castSpell({
+              code: cleanCode,
+              playerToken: token,
+              spellType: msg.spellType,
+              target: msg.target,
+            });
+            if (!res.ok) replyFn({ type: 'variant:error', code: cleanCode, message: res.error });
+            else broadcastVariantRoom(cleanCode);
+          } else if (msg.type === 'variant:resign') {
+            const res = variantRoomManager.resign(cleanCode, token);
+            if (!res.ok) replyFn({ type: 'variant:error', code: cleanCode, message: res.error });
+            else {
+              broadcastVariantRoom(cleanCode);
+              scheduleVariantBotStepIfNeeded(cleanCode);
+            }
+          } else if (msg.type === 'variant:chat') {
+            const res = variantRoomManager.sendChat({
+              code: cleanCode,
+              playerToken: token,
+              text: msg.text ?? '',
+              clientMsgId: msg.clientMsgId,
+            });
+            if (!res.ok) replyFn({ type: 'variant:error', code: cleanCode, message: res.error });
+            else broadcastVariantRoom(cleanCode);
+          }
+        }
+
+        function ensureHostSharing(code) {
+          const cleanCode = normalizeRoomCode(code);
+          if (hostedChannels.has(cleanCode)) return;
+          const entry = {
+            bc: null,
+            peer: null,
+            conns: new Map(),
+            tokens: new Map(),
+            roles: new Map(),
+          };
+          hostedChannels.set(cleanCode, entry);
+
+          if (typeof BroadcastChannel !== 'undefined') {
+            try {
+              const bc = new BroadcastChannel(`crown-square-room-${cleanCode}`);
+              entry.bc = bc;
+              bc.onmessage = (ev) => {
+                const payload = ev.data;
+                if (!payload || payload.kind !== 'client' || !payload.clientId || !payload.msg) return;
+                handleHostedRemoteAction(cleanCode, payload.clientId, payload.msg, (replyMsg) => {
+                  try {
+                    bc.postMessage({ kind: 'direct', targetClientId: payload.clientId, msg: replyMsg });
+                  } catch {}
+                });
+              };
+            } catch {
+              // Ignore BroadcastChannel unavailability in restricted origins
+            }
+          }
+
+          getPeerModule().then((mod) => {
+            if (!mod?.Peer || !hostedChannels.has(cleanCode)) return;
+            try {
+              const peer = new mod.Peer(`crown-square-${cleanCode}`);
+              entry.peer = peer;
+              peer.on('connection', (conn) => {
+                const clientId = conn.peer || Math.random().toString(36).slice(2);
+                entry.conns.set(clientId, conn);
+                conn.on('data', (payload) => {
+                  if (!payload || payload.kind !== 'client' || !payload.msg) return;
+                  handleHostedRemoteAction(cleanCode, clientId, payload.msg, (replyMsg) => {
+                    try {
+                      if (conn.open) conn.send({ kind: 'direct', targetClientId: clientId, msg: replyMsg });
+                    } catch {}
+                  });
+                });
+                conn.on('close', () => {
+                  entry.conns.delete(clientId);
+                });
+              });
+              peer.on('error', () => {
+                // Non-fatal: local & same-browser play continues working
+              });
+            } catch {
+              // Ignore WebRTC/PeerJS initialization failures in strict sandboxes
+            }
+          });
+        }
+
+        function detachClient(sock) {
+          const meta = localClients.get(sock);
+          if (!meta) return;
+          if (meta.remoteTransport) {
+            try {
+              meta.remoteTransport.close();
+            } catch {}
+            meta.remoteTransport = null;
+          }
+          if (meta.roomCode && meta.playerToken) {
+            const oldCode = meta.roomCode;
+            const oldToken = meta.playerToken;
+            meta.roomCode = null;
+            meta.playerToken = null;
+            if (roomManager.disconnectClient(oldCode, oldToken)) {
+              broadcastRoom(oldCode);
+            }
+          }
+          if (meta.variantRoomCode && meta.variantToken) {
+            const oldCode = meta.variantRoomCode;
+            const oldToken = meta.variantToken;
+            meta.variantRoomCode = null;
+            meta.variantToken = null;
+            meta.variantRole = null;
+            if (variantRoomManager.disconnectClient(oldCode, oldToken)) {
+              broadcastVariantRoom(oldCode);
+            }
+          }
+        }
+
+        function connectRemoteGuest(sock, code, initialJoinMsg) {
+          const cleanCode = normalizeRoomCode(code);
+          const meta = localClients.get(sock);
+          if (!meta) return;
+          const clientId = `guest-${Math.random().toString(36).slice(2)}`;
+          let settled = false;
+          let activeSend = null;
+          const closeFns = [];
+
+          const timeoutTimer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              deliverToLocalSocket(sock, {
+                type: 'room:error',
+                code: cleanCode,
+                message: 'Room not found. Share this page URL or host a room in this session.',
+              });
+            }
+          }, 5000);
+
+          const handleIncoming = (payload) => {
+            if (!payload || !payload.msg) return;
+            if (payload.kind === 'direct' && payload.targetClientId !== clientId) return;
+            if (!settled) {
+              settled = true;
+              clearTimeout(timeoutTimer);
+            }
+            deliverToLocalSocket(sock, payload.msg);
+          };
+
+          meta.remoteTransport = {
+            send: (m) => {
+              if (activeSend) activeSend(m);
+            },
+            close: () => {
+              clearTimeout(timeoutTimer);
+              for (const fn of closeFns) {
+                try {
+                  fn();
+                } catch {}
+              }
+            },
+          };
+
+          if (typeof BroadcastChannel !== 'undefined') {
+            try {
+              const bc = new BroadcastChannel(`crown-square-room-${cleanCode}`);
+              bc.onmessage = (ev) => {
+                if (!activeSend) {
+                  activeSend = (m) => bc.postMessage({ kind: 'client', clientId, msg: m });
+                }
+                handleIncoming(ev.data);
+              };
+              bc.postMessage({ kind: 'client', clientId, msg: initialJoinMsg });
+              closeFns.push(() => bc.close());
+            } catch {}
+          }
+
+          getPeerModule().then((mod) => {
+            if (!mod?.Peer || settled) return;
+            try {
+              const peer = new mod.Peer();
+              closeFns.push(() => peer.destroy());
+              peer.on('open', () => {
+                if (settled) return;
+                const conn = peer.connect(`crown-square-${cleanCode}`, { reliable: true });
+                conn.on('open', () => {
+                  if (!activeSend) {
+                    activeSend = (m) => conn.send({ kind: 'client', clientId, msg: m });
+                  }
+                  conn.send({ kind: 'client', clientId, msg: initialJoinMsg });
+                });
+                conn.on('data', (data) => handleIncoming(data));
+                conn.on('error', () => {});
+              });
+              peer.on('error', () => {});
+            } catch {}
+          });
+        }
+
+        function handleLocalMessage(sock, raw) {
+          let msg;
+          try {
+            msg = JSON.parse(String(raw));
+          } catch {
+            deliverToLocalSocket(sock, { type: 'room:error', message: 'Invalid WebSocket payload.' });
+            return;
+          }
+          const meta = localClients.get(sock);
+          if (!meta || !msg || typeof msg.type !== 'string') return;
+
+          if (
+            meta.remoteTransport &&
+            msg.type !== 'room:create' &&
+            msg.type !== 'variant:create' &&
+            msg.type !== 'room:join' &&
+            msg.type !== 'variant:join' &&
+            msg.type !== 'room:leave' &&
+            msg.type !== 'variant:leave'
+          ) {
+            meta.remoteTransport.send(msg);
+            return;
+          }
+
+          switch (msg.type) {
+            case 'room:create': {
+              detachClient(sock);
+              const created = roomManager.createRoom({
+                playerName: msg.playerName || 'Player 1',
+                preferredColor: msg.preferredColor || 'random',
+                timeControl: msg.timeControl || 'untimed',
+                playerToken: msg.playerToken,
+              });
+              meta.roomCode = created.code;
+              meta.playerToken = created.playerToken;
+              ensureHostSharing(created.code);
+              deliverToLocalSocket(sock, {
+                type: 'room:joined',
+                code: created.code,
+                role: created.role,
+                playerToken: created.playerToken,
+                state: created.snapshot,
+              });
+              break;
+            }
+            case 'room:join': {
+              const requestedCode = normalizeRoomCode(msg.code || '');
+              if (
+                (meta.roomCode && meta.roomCode !== requestedCode) ||
+                (meta.variantRoomCode && meta.variantRoomCode !== requestedCode)
+              ) {
+                detachClient(sock);
+              }
+              if (!roomManager.hasRoom(requestedCode) && variantRoomManager.hasRoom(requestedCode)) {
+                const joinedVar = variantRoomManager.joinRoom({
+                  code: requestedCode,
+                  playerName: msg.playerName || 'Guest',
+                  playerToken: msg.playerToken,
+                });
+                if (!joinedVar.ok) {
+                  deliverToLocalSocket(sock, {
+                    type: 'variant:error',
+                    code: requestedCode,
+                    message: joinedVar.error,
+                  });
+                  return;
+                }
+                meta.variantRoomCode = joinedVar.data.code;
+                meta.variantToken = joinedVar.data.playerToken;
+                meta.variantRole = joinedVar.data.role;
+                deliverToLocalSocket(sock, {
+                  type: 'variant:joined',
+                  code: joinedVar.data.code,
+                  role: joinedVar.data.role,
+                  playerToken: joinedVar.data.playerToken,
+                  state: joinedVar.data.snapshot,
+                });
+                broadcastVariantRoom(joinedVar.data.code);
+                scheduleVariantBotStepIfNeeded(joinedVar.data.code);
+                break;
+              }
+              if (roomManager.hasRoom(requestedCode)) {
+                const joined = roomManager.joinRoom({
+                  code: requestedCode,
+                  playerName: msg.playerName || 'Guest',
+                  playerToken: msg.playerToken,
+                });
+                if (!joined.ok) {
+                  deliverToLocalSocket(sock, {
+                    type: 'room:error',
+                    code: requestedCode,
+                    message: joined.error,
+                  });
+                  return;
+                }
+                meta.roomCode = joined.data.code;
+                meta.playerToken = joined.data.playerToken;
+                deliverToLocalSocket(sock, {
+                  type: 'room:joined',
+                  code: joined.data.code,
+                  role: joined.data.role,
+                  playerToken: joined.data.playerToken,
+                  state: joined.data.snapshot,
+                });
+                broadcastRoom(joined.data.code);
+              } else {
+                connectRemoteGuest(sock, requestedCode, msg);
+              }
+              break;
+            }
+            case 'room:move': {
+              if (!meta.roomCode || !meta.playerToken) return;
+              const res = roomManager.makeMove({
+                code: meta.roomCode,
+                playerToken: meta.playerToken,
+                from: msg.from,
+                to: msg.to,
+                promotion: msg.promotion,
+              });
+              if (!res.ok) deliverToLocalSocket(sock, { type: 'room:error', code: meta.roomCode, message: res.error });
+              else broadcastRoom(meta.roomCode);
+              break;
+            }
+            case 'room:chat': {
+              if (!meta.roomCode || !meta.playerToken) return;
+              const res = roomManager.sendChat({
+                code: meta.roomCode,
+                playerToken: meta.playerToken,
+                text: msg.text ?? '',
+                clientMsgId: msg.clientMsgId,
+              });
+              if (!res.ok) deliverToLocalSocket(sock, { type: 'room:error', code: meta.roomCode, message: res.error });
+              else broadcastRoom(meta.roomCode);
+              break;
+            }
+            case 'room:resign': {
+              if (!meta.roomCode || !meta.playerToken) return;
+              const res = roomManager.resign(meta.roomCode, meta.playerToken);
+              if (!res.ok) deliverToLocalSocket(sock, { type: 'room:error', code: meta.roomCode, message: res.error });
+              else broadcastRoom(meta.roomCode);
+              break;
+            }
+            case 'room:draw_offer': {
+              if (!meta.roomCode || !meta.playerToken) return;
+              const res = roomManager.offerDraw(meta.roomCode, meta.playerToken);
+              if (!res.ok) deliverToLocalSocket(sock, { type: 'room:error', code: meta.roomCode, message: res.error });
+              else broadcastRoom(meta.roomCode);
+              break;
+            }
+            case 'room:draw_respond': {
+              if (!meta.roomCode || !meta.playerToken) return;
+              const res = roomManager.respondDraw(meta.roomCode, meta.playerToken, msg.accept);
+              if (!res.ok) deliverToLocalSocket(sock, { type: 'room:error', code: meta.roomCode, message: res.error });
+              else broadcastRoom(meta.roomCode);
+              break;
+            }
+            case 'room:rematch': {
+              if (!meta.roomCode || !meta.playerToken) return;
+              const res = roomManager.requestRematch(meta.roomCode, meta.playerToken);
+              if (!res.ok) deliverToLocalSocket(sock, { type: 'room:error', code: meta.roomCode, message: res.error });
+              else broadcastRoom(meta.roomCode);
+              break;
+            }
+            case 'room:leave':
+            case 'variant:leave': {
+              detachClient(sock);
+              break;
+            }
+            case 'variant:create': {
+              detachClient(sock);
+              const created = variantRoomManager.createRoom({
+                variant: msg.variant,
+                playerName: msg.playerName || 'Player 1',
+                preferredColor: msg.preferredColor || 'random',
+                playerToken: msg.playerToken,
+              });
+              meta.variantRoomCode = created.code;
+              meta.variantToken = created.playerToken;
+              meta.variantRole = created.role;
+              ensureHostSharing(created.code);
+              deliverToLocalSocket(sock, {
+                type: 'variant:joined',
+                code: created.code,
+                role: created.role,
+                playerToken: created.playerToken,
+                state: created.snapshot,
+              });
+              break;
+            }
+            case 'variant:join': {
+              const requestedCode = normalizeRoomCode(msg.code || '');
+              if (variantRoomManager.hasRoom(requestedCode)) {
+                const joined = variantRoomManager.joinRoom({
+                  code: requestedCode,
+                  playerName: msg.playerName || 'Guest',
+                  playerToken: msg.playerToken,
+                });
+                if (!joined.ok) {
+                  deliverToLocalSocket(sock, {
+                    type: 'variant:error',
+                    code: requestedCode,
+                    message: joined.error,
+                  });
+                  return;
+                }
+                meta.variantRoomCode = joined.data.code;
+                meta.variantToken = joined.data.playerToken;
+                meta.variantRole = joined.data.role;
+                deliverToLocalSocket(sock, {
+                  type: 'variant:joined',
+                  code: joined.data.code,
+                  role: joined.data.role,
+                  playerToken: joined.data.playerToken,
+                  state: joined.data.snapshot,
+                });
+                broadcastVariantRoom(joined.data.code);
+                scheduleVariantBotStepIfNeeded(joined.data.code);
+              } else {
+                connectRemoteGuest(sock, requestedCode, msg);
+              }
+              break;
+            }
+            case 'variant:move': {
+              if (!meta.variantRoomCode || !meta.variantToken) return;
+              const res = variantRoomManager.makeMove({
+                code: meta.variantRoomCode,
+                playerToken: meta.variantToken,
+                move2P: msg.move2P,
+                move4P: msg.move4P,
+              });
+              if (!res.ok) deliverToLocalSocket(sock, { type: 'variant:error', code: meta.variantRoomCode, message: res.error });
+              else {
+                broadcastVariantRoom(meta.variantRoomCode);
+                scheduleVariantBotStepIfNeeded(meta.variantRoomCode);
+              }
+              break;
+            }
+            case 'variant:spell': {
+              if (!meta.variantRoomCode || !meta.variantToken) return;
+              const res = variantRoomManager.castSpell({
+                code: meta.variantRoomCode,
+                playerToken: meta.variantToken,
+                spellType: msg.spellType,
+                target: msg.target,
+              });
+              if (!res.ok) deliverToLocalSocket(sock, { type: 'variant:error', code: meta.variantRoomCode, message: res.error });
+              else broadcastVariantRoom(meta.variantRoomCode);
+              break;
+            }
+            case 'variant:start_with_bots': {
+              if (!meta.variantRoomCode || !meta.variantToken) return;
+              const res = variantRoomManager.startWithBots(meta.variantRoomCode, meta.variantToken);
+              if (!res.ok) deliverToLocalSocket(sock, { type: 'variant:error', code: meta.variantRoomCode, message: res.error });
+              else {
+                broadcastVariantRoom(meta.variantRoomCode);
+                scheduleVariantBotStepIfNeeded(meta.variantRoomCode);
+              }
+              break;
+            }
+            case 'variant:resign': {
+              if (!meta.variantRoomCode || !meta.variantToken) return;
+              const res = variantRoomManager.resign(meta.variantRoomCode, meta.variantToken);
+              if (!res.ok) deliverToLocalSocket(sock, { type: 'variant:error', code: meta.variantRoomCode, message: res.error });
+              else {
+                broadcastVariantRoom(meta.variantRoomCode);
+                scheduleVariantBotStepIfNeeded(meta.variantRoomCode);
+              }
+              break;
+            }
+            case 'variant:rematch': {
+              if (!meta.variantRoomCode || !meta.variantToken) return;
+              const res = variantRoomManager.requestRematch(meta.variantRoomCode, meta.variantToken);
+              if (!res.ok) {
+                deliverToLocalSocket(sock, {
+                  type: 'variant:error',
+                  code: meta.variantRoomCode,
+                  message: res.error,
+                });
+                return;
+              }
+              broadcastVariantRoom(meta.variantRoomCode);
+              scheduleVariantBotStepIfNeeded(meta.variantRoomCode);
+              break;
+            }
+            case 'variant:chat': {
+              if (!meta.variantRoomCode || !meta.variantToken) return;
+              const res = variantRoomManager.sendChat({
+                code: meta.variantRoomCode,
+                playerToken: meta.variantToken,
+                text: msg.text ?? '',
+                clientMsgId: msg.clientMsgId,
+              });
+              if (!res.ok) deliverToLocalSocket(sock, { type: 'variant:error', code: meta.variantRoomCode, message: res.error });
+              else broadcastVariantRoom(meta.variantRoomCode);
+              break;
+            }
+          }
+        }
+
+        setInterval(() => {
+          const timedOut = roomManager.tickClocks();
+          for (const snapshot of timedOut) {
+            broadcastRoom(snapshot.code);
+          }
+        }, 500);
+
+        class VirtualWebSocket {
+          static CONNECTING = 0;
+          static OPEN = 1;
+          static CLOSING = 2;
+          static CLOSED = 3;
+
+          CONNECTING = 0;
+          OPEN = 1;
+          CLOSING = 2;
+          CLOSED = 3;
+
+          constructor(url, protocols) {
+            const urlStr = String(url ?? '');
+            if (!urlStr.endsWith('/ws')) {
+              return new NativeWebSocket(url, protocols);
+            }
+            this.url = urlStr;
+            this.readyState = 0;
+            this._listeners = new Map();
+            this.onopen = null;
+            this.onmessage = null;
+            this.onclose = null;
+            this.onerror = null;
+
+            localClients.set(this, {
+              roomCode: null,
+              playerToken: null,
+              variantRoomCode: null,
+              variantToken: null,
+              variantRole: null,
+              remoteTransport: null,
+            });
+
+            queueMicrotask(() => {
+              if (this.readyState !== 0) return;
+              this.readyState = 1;
+              this._emit('open', new Event('open'));
+            });
+          }
+
+          addEventListener(type, fn) {
+            if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+            this._listeners.get(type).add(fn);
+          }
+
+          removeEventListener(type, fn) {
+            this._listeners.get(type)?.delete(fn);
+          }
+
+          _emit(type, event) {
+            const handler = this[`on${type}`];
+            if (typeof handler === 'function') handler.call(this, event);
+            const set = this._listeners.get(type);
+            if (set) {
+              for (const fn of set) fn.call(this, event);
+            }
+          }
+
+          send(data) {
+            if (this.readyState !== 1) return;
+            handleLocalMessage(this, data);
+          }
+
+          close() {
+            if (this.readyState === 3) return;
+            this.readyState = 3;
+            detachClient(this);
+            localClients.delete(this);
+            this._emit('close', new CloseEvent('close'));
+          }
+        }
+
+        window.WebSocket = VirtualWebSocket;
+      }
+
       async function bootstrap() {
-        const [{ transform }, lexer] = await Promise.all([
+        const [{ transform }, lexer, backendOnline] = await Promise.all([
           import(/* @vite-ignore */ SUCRASE_CDN),
           import(/* @vite-ignore */ LEXER_CDN),
+          hasLiveBackend(),
         ]);
         await lexer.init;
 
@@ -165,6 +1017,20 @@
 
         const emptyCssBlobUrl = URL.createObjectURL(
           new Blob(['export default {};\n'], { type: 'text/javascript' })
+        );
+        const nodeCryptoShimUrl = URL.createObjectURL(
+          new Blob(
+            [
+              `export function randomUUID() {\n` +
+                `  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();\n` +
+                `  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {\n` +
+                `    const r = (Math.random() * 16) | 0;\n` +
+                `    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);\n` +
+                `  });\n` +
+                `}\n`,
+            ],
+            { type: 'text/javascript' }
+          )
         );
         const compiledBlobCache = new Map();
 
@@ -188,7 +1054,9 @@
             if (!spec) continue;
 
             let resolvedUrl = null;
-            if (NPM_CDN_MAP[spec]) {
+            if (spec === 'node:crypto' || spec === 'crypto') {
+              resolvedUrl = nodeCryptoShimUrl;
+            } else if (NPM_CDN_MAP[spec]) {
               resolvedUrl = NPM_CDN_MAP[spec];
             } else if (spec.startsWith('./') || spec.startsWith('../')) {
               const targetPath = resolveRepoPath(filePath, spec, knownFiles);
@@ -214,6 +1082,20 @@
           );
           compiledBlobCache.set(filePath, blobUrl);
           return blobUrl;
+        }
+
+        if (!backendOnline) {
+          const [roomMgrUrl, variantRoomMgrUrl, chessLogicUrl] = await Promise.all([
+            compileModule('src/server/roomManager.ts'),
+            compileModule('src/server/variantRoomManager.ts'),
+            compileModule('src/shared/chessLogic.ts'),
+          ]);
+          const [{ RoomManager }, { VariantRoomManager }, { normalizeRoomCode }] = await Promise.all([
+            import(/* @vite-ignore */ roomMgrUrl),
+            import(/* @vite-ignore */ variantRoomMgrUrl),
+            import(/* @vite-ignore */ chessLogicUrl),
+          ]);
+          installVirtualWebSocketBridge({ RoomManager, VariantRoomManager, normalizeRoomCode });
         }
 
         const entryUrl = await compileModule('src/main.tsx');
